@@ -1,0 +1,1665 @@
+"use client";
+
+import { ArrowLeft, Check, CheckCircle2, ChevronRight, Clock, Copy, CreditCard, ExternalLink, FileText, Leaf, Loader2, Lock, MapPin, Minus, Package, Phone, Plus, QrCode, RotateCcw, ShieldCheck, Sparkles, Tag, Truck, User, X, Zap } from "lucide-react";
+import Image from "next/image";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useState, useEffect, useRef } from "react";
+import { computePaymentRemainingSeconds, formatPaymentHoldClock, PAYMENT_HOLD_SECONDS } from "@/lib/payment-hold";
+import { calculateAgriClubPoints } from "@/lib/loyalty-points";
+import { catalogService, type ApiProduct, type ApiVoucher } from "@/services/catalog.service";
+import { ShopeeVoucherPicker } from "@/components/cart/shopee-voucher-picker";
+import { evaluateVoucher, type EvaluatedVoucher, type VoucherCategory } from "@/lib/voucher-rules";
+import { loyaltyService } from "@/services/loyalty.service";
+import { paymentService, type PaymentLinkResponse } from "@/services/payment.service";
+import { useAuthStore } from "@/stores/auth-store";
+import { useNotificationStore } from "@/stores/notification-store";
+import { toast } from "@/stores/toast-store";
+import { StockOverflowModal, type StockOverflowPrompt } from "@/components/cart/stock-overflow-modal";
+import { cn } from "@/utils/cn";
+
+type QuickBuyModalProps = {
+  isOpen: boolean;
+  onClose: () => void;
+  product: ApiProduct | null;
+  initialQty?: number;
+};
+
+type AppliedVoucher = {
+  code: string;
+  type: "freeship" | "discount";
+  discount: number;
+  message: string;
+};
+
+export function QuickBuyModal({
+  isOpen,
+  onClose,
+  product,
+  initialQty = 1,
+}: QuickBuyModalProps) {
+  const router = useRouter();
+  const { user } = useAuthStore();
+  const { addNotification } = useNotificationStore();
+
+  const [qty, setQty] = useState(initialQty);
+  const [stockOverflowPrompt, setStockOverflowPrompt] = useState<StockOverflowPrompt | null>(null);
+  const [receiverName, setReceiverName] = useState(user?.name || "Lê Quang Minh");
+  const [receiverPhone, setReceiverPhone] = useState(user?.phone || "0988776655");
+  const [receiverAddress, setReceiverAddress] = useState(
+    user?.address || "Số 123 Cầu Giấy, Phường Dịch Vọng, Quận Cầu Giấy, Hà Nội"
+  );
+  const [deliveryNote, setDeliveryNote] = useState("");
+
+  const [selectedDiscountVoucher, setSelectedDiscountVoucher] = useState<AppliedVoucher | null>(null);
+  const [selectedFreeshipVoucher, setSelectedFreeshipVoucher] = useState<AppliedVoucher | null>(null);
+  const [voucherError, setVoucherError] = useState<string | null>(null);
+  const [isValidatingVoucher, setIsValidatingVoucher] = useState(false);
+  const [usedVoucherCodes, setUsedVoucherCodes] = useState<string[]>([]);
+  const [userTier, setUserTier] = useState<string>("BRONZE");
+  const [firstOrderEligible, setFirstOrderEligible] = useState<boolean>(true);
+
+  const [paymentMethod, setPaymentMethod] = useState<"payos" | "cod">("payos");
+  const [currentStep, setCurrentStep] = useState<1 | 2 | 3>(1);
+  const [deliverySlot, setDeliverySlot] = useState("all_day");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [completedOrderCode, setCompletedOrderCode] = useState<string | null>(null);
+
+  // Terms and condition agreement & In-Modal View Switch (never pre-checked by default)
+  const [agreeTerms, setAgreeTerms] = useState(false);
+  const [isViewingTerms, setIsViewingTerms] = useState(false);
+
+  // payOS VietQR Modal state & 30-minute hold countdown
+  const [showPayosQr, setShowPayosQr] = useState(false);
+  const [payosData, setPayosData] = useState<PaymentLinkResponse | null>(null);
+  const [holdSecondsLeft, setHoldSecondsLeft] = useState(PAYMENT_HOLD_SECONDS); // 30 minutes = 1800 seconds
+  const [activeVouchers, setActiveVouchers] = useState<ApiVoucher[]>([]);
+  const [hasCopiedContent, setHasCopiedContent] = useState(false);
+  const [pointsMultiplier, setPointsMultiplier] = useState<number>(1.0);
+  const expiredCancelTriggeredRef = useRef<string | null>(null);
+
+  // Sync state when product opens
+  useEffect(() => {
+    if (isOpen) {
+      expiredCancelTriggeredRef.current = null;
+      setCurrentStep(1);
+      setQty(initialQty > 0 ? initialQty : 1);
+      setSelectedDiscountVoucher(null);
+      setSelectedFreeshipVoucher(null);
+      setVoucherError(null);
+      setCompletedOrderCode(null);
+      setShowPayosQr(false);
+      setPayosData(null);
+      setHoldSecondsLeft(1800);
+      setAgreeTerms(false);
+      setIsViewingTerms(false);
+      setHasCopiedContent(false);
+
+      if (user?.name) setReceiverName(user.name);
+      if (user?.phone) setReceiverPhone(user.phone);
+      if (user?.address) setReceiverAddress(user.address);
+
+      const targetEmail = user?.email || undefined;
+      Promise.all([
+        catalogService.getVoucherEligibility(targetEmail).catch(() => null),
+        catalogService.getVouchers(targetEmail).catch(() => []),
+        targetEmail ? catalogService.getWalletVouchers(targetEmail).catch(() => []) : Promise.resolve([]),
+        loyaltyService.getLoyaltyMe(targetEmail).catch(() => null),
+      ]).then(([elig, floorList, walletList, lp]) => {
+        if (elig) {
+          setUsedVoucherCodes(elig.usedCodes || []);
+          setUserTier(elig.userTier || "BRONZE");
+          setFirstOrderEligible(Boolean(elig.firstOrderEligible));
+        } else if (targetEmail) {
+          catalogService.getUsedVouchers(targetEmail).then(setUsedVoucherCodes).catch(() => {});
+        }
+
+        if (lp?.pointsMultiplier && lp.pointsMultiplier > 0) {
+          setPointsMultiplier(lp.pointsMultiplier);
+        } else {
+          setPointsMultiplier(1.0);
+        }
+        if (lp?.tier && !elig?.userTier) {
+          setUserTier(lp.tier);
+        }
+
+        const merged = new Map<string, ApiVoucher>();
+        for (const v of [...(walletList || []), ...(floorList || [])]) {
+          if (v && v.code) {
+            merged.set(v.code.toUpperCase(), v);
+          }
+        }
+        setActiveVouchers(Array.from(merged.values()));
+      });
+    }
+  }, [isOpen, initialQty, user]);
+
+  // 30-minute hold countdown timer when VietQR is open
+  useEffect(() => {
+    if (!showPayosQr) return;
+    if (payosData?.expiredAt) {
+      setHoldSecondsLeft(computePaymentRemainingSeconds(null, payosData.expiredAt));
+    }
+    const timer = setInterval(() => {
+      setHoldSecondsLeft((prev) =>
+        payosData?.expiredAt
+          ? computePaymentRemainingSeconds(null, payosData.expiredAt)
+          : prev > 0
+          ? prev - 1
+          : 0
+      );
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [showPayosQr, payosData?.expiredAt]);
+
+  // Auto redirect to customer dashboard order details when COD order completes (never hijack PayOS QR flow)
+  useEffect(() => {
+    if (completedOrderCode && !showPayosQr && paymentMethod !== "payos") {
+      const timer = setTimeout(() => {
+        onClose();
+        router.push(`/dashboard/customer?tab=orders&order=${completedOrderCode}`);
+      }, 1500);
+      return () => clearTimeout(timer);
+    }
+  }, [completedOrderCode, showPayosQr, paymentMethod, onClose, router]);
+
+  // Real-time automatic payment confirmation polling (Auto detect when money arrives via VietQR)
+  useEffect(() => {
+    if (!showPayosQr || !completedOrderCode || holdSecondsLeft <= 0) return;
+    const interval = setInterval(async () => {
+      try {
+        const res = await paymentService.checkPaymentStatus(completedOrderCode);
+        if (res && res.status === "PAID") {
+          clearInterval(interval);
+          const productSub = (product?.price || 0) * (qty || 1);
+          const pts = calculateAgriClubPoints(productSub, pointsMultiplier);
+          addNotification({
+            id: `notif-paid-${completedOrderCode}`,
+            title: `✅ Thanh toán VietQR thành công đơn #${completedOrderCode}`,
+            message: `Hệ thống đã nhận chuyển khoản cho đơn #${completedOrderCode}. Đơn hàng đã chuyển sang Chờ đóng gói kho lạnh!`,
+            type: "order",
+            link: `/dashboard/customer?tab=orders&order=${completedOrderCode}`,
+          });
+          addNotification({
+            id: `notif-points-${completedOrderCode}`,
+            title: `🎁 Tích điểm thành công: +${pts} điểm AgriClub!`,
+            message: `Chúc mừng! Bạn vừa được cộng +${pts} điểm thưởng từ đơn #${completedOrderCode} vào Ví Hội Viên AgriClub. Đủ điểm có thể đổi ngay Voucher giảm giá!`,
+            type: "voucher",
+            link: `/dashboard/customer?tab=points`,
+          });
+          toast.success(`Ting ting! Đã nhận thanh toán VietQR & cộng +${pts} điểm thưởng cho đơn #${completedOrderCode}!`);
+          setShowPayosQr(false);
+          onClose();
+          router.push(`/dashboard/customer?tab=orders&order=${completedOrderCode}`);
+        }
+      } catch {
+        // ignore polling errors
+      }
+    }, 2000);
+    return () => clearInterval(interval);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showPayosQr, completedOrderCode, onClose, router, addNotification]);
+
+  // Re-evaluate already selected vouchers ONLY while customer is still editing Step 1
+  useEffect(() => {
+    if (!isOpen || !product || currentStep !== 1 || showPayosQr || completedOrderCode) return;
+    const sub = (product.price || 0) * (qty || 1);
+    const itemsSnap = [{ cert: product.cert, subtotal: sub }];
+    const ctx = {
+      subtotal: sub,
+      shippingFee: 25000,
+      items: itemsSnap,
+      userTier,
+      firstOrderEligible,
+      usedCodes: usedVoucherCodes,
+    };
+
+    if (selectedDiscountVoucher) {
+      const found = activeVouchers.find((v) => v.code.toUpperCase() === selectedDiscountVoucher.code.toUpperCase());
+      if (found) {
+        const ev = evaluateVoucher(found, ctx);
+        if (!ev.eligible) {
+          setSelectedDiscountVoucher(null);
+          toast.info(`Đã tự động gỡ mã ${ev.code}: ${ev.reasonText}`);
+        } else if (ev.estimatedDiscount !== selectedDiscountVoucher.discount) {
+          setSelectedDiscountVoucher((prev) => (prev ? { ...prev, discount: ev.estimatedDiscount } : null));
+        }
+      }
+    }
+
+    if (selectedFreeshipVoucher) {
+      const found = activeVouchers.find((v) => v.code.toUpperCase() === selectedFreeshipVoucher.code.toUpperCase());
+      if (found) {
+        const ev = evaluateVoucher(found, ctx);
+        if (!ev.eligible) {
+          setSelectedFreeshipVoucher(null);
+          toast.info(`Đã tự động gỡ mã ${ev.code}: ${ev.reasonText}`);
+        }
+      }
+    }
+  }, [isOpen, product, qty, currentStep, showPayosQr, completedOrderCode, activeVouchers, userTier, firstOrderEligible, usedVoucherCodes, selectedDiscountVoucher, selectedFreeshipVoucher]);
+
+  // Auto-cancel unpaid QR order immediately when the 30-minute payment countdown expires
+  useEffect(() => {
+    if (!showPayosQr || !completedOrderCode || holdSecondsLeft > 0) return;
+    if (expiredCancelTriggeredRef.current === completedOrderCode) return;
+    expiredCancelTriggeredRef.current = completedOrderCode;
+
+    (async () => {
+      try {
+        const res = await paymentService.checkPaymentStatus(completedOrderCode);
+        if (res?.status === "PAID") {
+          setShowPayosQr(false);
+          onClose();
+          router.push(`/dashboard/customer?tab=orders&order=${completedOrderCode}`);
+          return;
+        }
+        await catalogService.cancelOrder(
+          completedOrderCode,
+          "Tự động hủy đơn do quá hạn thanh toán QR 30 phút",
+          receiverPhone
+        );
+      } catch {
+        // Backend scheduler also enforces 30m timeout cancellation
+      } finally {
+        const targetEmail = user?.email || "customer@gmail.com";
+        const voucherCodesText = [selectedDiscountVoucher?.code, selectedFreeshipVoucher?.code]
+          .filter(Boolean)
+          .join(" + ");
+        if (voucherCodesText) {
+          catalogService.unmarkVoucherUsedLocal(targetEmail, voucherCodesText);
+        }
+        catalogService.getUsedVouchers(targetEmail).then(setUsedVoucherCodes).catch(() => {});
+      }
+    })();
+  }, [showPayosQr, completedOrderCode, holdSecondsLeft, receiverPhone, user?.email, selectedDiscountVoucher?.code, selectedFreeshipVoucher?.code, onClose, router]);
+
+  if (!isOpen || !product) return null;
+
+  const subtotal = (product.price || 0) * (qty || 1);
+  const baseShipping = 25000;
+  const isFreeship = Boolean(selectedFreeshipVoucher);
+  const shippingFee = isFreeship ? 0 : baseShipping;
+  const productDiscountAmount = selectedDiscountVoucher ? selectedDiscountVoucher.discount : 0;
+  const shippingDiscountAmount = isFreeship ? baseShipping : 0;
+  const discountAmount = productDiscountAmount + shippingDiscountAmount;
+
+  const total = Math.max(0, subtotal + shippingFee - productDiscountAmount);
+  const pointsEarned = calculateAgriClubPoints(subtotal, pointsMultiplier);
+
+  function formatCountdown(sec: number) {
+    return formatPaymentHoldClock(sec);
+  }
+
+  function handleSafeClose() {
+    if (showPayosQr && completedOrderCode) {
+      toast.info(
+        `Đơn hàng #${completedOrderCode} đã được lưu ở trạng thái Chờ thanh toán (Giữ hàng 30 phút).`
+      );
+      onClose();
+      router.push(`/dashboard/customer?tab=orders&order=${completedOrderCode}`);
+      return;
+    }
+    onClose();
+  }
+
+  function redirectToLoginForOrder() {
+    if (typeof window !== "undefined" && product) {
+      const targetCode = product.batchCode || product.id || product.name;
+      sessionStorage.setItem(
+        "agri_post_login_redirect",
+        `/products?buy=${encodeURIComponent(targetCode)}`
+      );
+    }
+    toast.info("Vui lòng đăng nhập tài khoản để đặt hàng, áp dụng Voucher (1 lượt/tài khoản) và tích điểm AgriClub!");
+    onClose();
+    router.push("/login");
+  }
+
+  async function handleApplyVoucher(codeToApply: string) {
+    if (!user) {
+      redirectToLoginForOrder();
+      return;
+    }
+    const targetCode = codeToApply.trim().toUpperCase();
+    if (!targetCode) {
+      setVoucherError("Vui lòng nhập mã ưu đãi.");
+      return;
+    }
+
+    if (usedVoucherCodes.includes(targetCode)) {
+      const msg = `Mỗi tài khoản chỉ được dùng mã [${targetCode}] 1 lần duy nhất. Bạn đã sử dụng mã này ở đơn hàng trước.`;
+      setVoucherError(msg);
+      toast.error(msg);
+      return;
+    }
+
+    setIsValidatingVoucher(true);
+    setVoucherError(null);
+
+    try {
+      const res = await catalogService.validateVoucher({
+        code: targetCode,
+        subtotal,
+        email: user?.email || "customer@gmail.com",
+        certs: product?.cert || undefined,
+        eligibleSubtotal: subtotal,
+      });
+
+      if (!res.valid) {
+        setVoucherError(res.message);
+        toast.error(res.message);
+      } else {
+        const applied: AppliedVoucher = {
+          code: res.code,
+          type: res.type || "discount",
+          discount: res.discount || 0,
+          message: res.message,
+        };
+        if (applied.type === "freeship") {
+          setSelectedFreeshipVoucher(applied);
+          toast.success(`Đã áp dụng mã Freeship ${res.code} (-${baseShipping.toLocaleString("vi-VN")}đ phí ship)`);
+        } else {
+          setSelectedDiscountVoucher(applied);
+          toast.success(`Đã áp dụng mã ${res.code}: Giảm ${(res.discount || 0).toLocaleString("vi-VN")} đ`);
+        }
+        setVoucherError(null);
+      }
+    } catch {
+      setVoucherError("Không thể kiểm tra mã ưu đãi. Vui lòng thử lại!");
+    } finally {
+      setIsValidatingVoucher(false);
+    }
+  }
+
+  async function handleSelectPickerVoucher(ev: EvaluatedVoucher) {
+    if (!user) {
+      redirectToLoginForOrder();
+      return;
+    }
+    if (
+      (ev.category === "discount" && selectedDiscountVoucher?.code === ev.code) ||
+      (ev.category === "freeship" && selectedFreeshipVoucher?.code === ev.code)
+    ) {
+      handleRemoveVoucherCategory(ev.category);
+      return;
+    }
+    await handleApplyVoucher(ev.code);
+  }
+
+  function handleRemoveVoucherCategory(category: VoucherCategory) {
+    if (category === "freeship") {
+      setSelectedFreeshipVoucher(null);
+      toast.info("Đã gỡ mã miễn phí vận chuyển.");
+    } else {
+      setSelectedDiscountVoucher(null);
+      toast.info("Đã gỡ mã giảm giá đơn hàng.");
+    }
+    setVoucherError(null);
+  }
+
+  function handleGoToStep2() {
+    if (!user) {
+      redirectToLoginForOrder();
+      return;
+    }
+    setCurrentStep(2);
+  }
+
+  function handleGoToStep3() {
+    if (!receiverName.trim()) {
+      toast.error("Vui lòng nhập họ và tên người nhận hàng.");
+      return;
+    }
+    const cleanPhone = receiverPhone.replace(/[^0-9]/g, "");
+    if (!cleanPhone || cleanPhone.length < 9 || cleanPhone.length > 11) {
+      toast.error("Vui lòng nhập số điện thoại hợp lệ (10 số).");
+      return;
+    }
+    if (!receiverAddress.trim()) {
+      toast.error("Vui lòng nhập địa chỉ nhận hàng.");
+      return;
+    }
+    setCurrentStep(3);
+  }
+
+  async function handleConfirmQuickOrder() {
+    if (!product) return;
+    if (product.stockLeft <= 0) {
+      setStockOverflowPrompt({
+        productName: product.name,
+        unit: product.unit || "kg",
+        requestedQty: qty,
+        availableQty: 0,
+        onBuyRemaining: () => setStockOverflowPrompt(null),
+        onCancelSwitch: () => {
+          setStockOverflowPrompt(null);
+          onClose();
+        },
+      });
+      return;
+    }
+    if (qty > product.stockLeft) {
+      setStockOverflowPrompt({
+        productName: product.name,
+        unit: product.unit || "kg",
+        requestedQty: qty,
+        availableQty: product.stockLeft,
+        onBuyRemaining: () => {
+          setQty(product.stockLeft);
+          setStockOverflowPrompt(null);
+        },
+        onCancelSwitch: () => {
+          setStockOverflowPrompt(null);
+          onClose();
+        },
+      });
+      return;
+    }
+
+    if (!agreeTerms) {
+      toast.error("Vui lòng tích chọn đồng ý với Điều khoản mua bán & Chính sách bảo quản nông sản.");
+      return;
+    }
+
+    if (!receiverName.trim()) {
+      toast.error("Vui lòng nhập họ và tên người nhận hàng.");
+      setCurrentStep(2);
+      return;
+    }
+    const cleanPhone = receiverPhone.replace(/[^0-9]/g, "");
+    if (!cleanPhone || cleanPhone.length < 9) {
+      toast.error("Vui lòng nhập số điện thoại hợp lệ.");
+      setCurrentStep(2);
+      return;
+    }
+    if (!receiverAddress.trim()) {
+      toast.error("Vui lòng nhập địa chỉ giao nhận hàng.");
+      setCurrentStep(2);
+      return;
+    }
+
+    setIsSubmitting(true);
+
+    try {
+      const voucherText =
+        [
+          selectedDiscountVoucher
+            ? `${selectedDiscountVoucher.code} (-${selectedDiscountVoucher.discount.toLocaleString("vi-VN")}đ)`
+            : null,
+          selectedFreeshipVoucher ? `${selectedFreeshipVoucher.code} (Freeship)` : null,
+        ]
+          .filter(Boolean)
+          .join(" + ") || undefined;
+
+      const slotLabels: Record<string, string> = {
+        all_day: "Giao hỏa tốc xe lạnh 24H",
+        office_hours: "Giờ hành chính (08:00 - 17:00)",
+        after_hours: "Ngoài giờ hành chính (Sau 17:30)",
+      };
+
+      const orderPayload = {
+        userEmail: user?.email || "customer@gmail.com",
+        receiverName: receiverName.trim(),
+        receiverPhone: receiverPhone.trim(),
+        receiverAddress: receiverAddress.trim(),
+        deliverySlot: slotLabels[deliverySlot] || "Giao hỏa tốc xe lạnh 24H",
+        deliveryNote: deliveryNote.trim() || undefined,
+        paymentMethod: paymentMethod.toUpperCase(),
+        voucherUsed: voucherText,
+        subtotal,
+        shippingFee,
+        discount: discountAmount,
+        total,
+        pointsAwarded: pointsEarned,
+        lotCode: product.batchCode || undefined,
+        items: [
+          {
+            name: product.name,
+            origin: product.farm || product.origin || "Đà Lạt, Lâm Đồng",
+            cert: product.cert || "VietGAP",
+            productId: product.id,
+            qty: `${qty} ${product.unit}`,
+            price: product.price * qty,
+            image: product.image,
+          },
+        ],
+      };
+
+      const res = await catalogService.createOrder(orderPayload);
+      const generatedOrderCode = res.orderCode;
+      try { sessionStorage.setItem(`agri-order-phone:${generatedOrderCode}`, receiverPhone); } catch { /* guest lookup is optional */ }
+
+      if (voucherText) {
+        catalogService.markVoucherUsedLocal(user?.email || "customer@gmail.com", voucherText);
+        const newlyUsed: string[] = [];
+        if (selectedDiscountVoucher) newlyUsed.push(selectedDiscountVoucher.code.toUpperCase());
+        if (selectedFreeshipVoucher) newlyUsed.push(selectedFreeshipVoucher.code.toUpperCase());
+        if (newlyUsed.length > 0) {
+          setUsedVoucherCodes((prev) => Array.from(new Set([...prev, ...newlyUsed])));
+        }
+      }
+
+      if (paymentMethod === "payos") {
+        setHoldSecondsLeft(1800);
+        addNotification({
+          id: `notif-pending-${generatedOrderCode}`,
+          title: `⏳ Đơn #${generatedOrderCode} đang chờ thanh toán (Giữ hàng 30 phút)`,
+          message: `Kho lạnh đang giữ tạm ${qty} ${product.unit} ${product.name} trong 30 phút. Vui lòng hoàn tất quét VietQR (${total.toLocaleString("vi-VN")}đ) để xuất kho!`,
+          type: "order",
+          link: `/dashboard/customer?tab=orders&order=${generatedOrderCode}`,
+        });
+
+        try {
+          const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+          const payLink = await paymentService.createPayOSPaymentLink(
+            generatedOrderCode,
+            `${origin}/checkout/success?orderCode=${generatedOrderCode}`,
+            `${origin}/checkout/cancel?orderCode=${generatedOrderCode}`
+          );
+          setPayosData(payLink);
+          setShowPayosQr(true);
+          setCompletedOrderCode(generatedOrderCode);
+          return;
+        } catch {
+          toast.error("Chưa lấy được liên kết payOS ngay. Đang chuyển đến đơn hàng để bạn mở lại mã VietQR.");
+          onClose();
+          router.push(`/dashboard/customer?tab=orders&order=${generatedOrderCode}`);
+          return;
+        }
+      }
+
+      setCompletedOrderCode(generatedOrderCode);
+
+      // COD: Push bell notification & auto redirect directly to the order details page
+      addNotification({
+        id: `notif-cod-${generatedOrderCode}`,
+        title: `📦 Đặt đơn COD #${generatedOrderCode} thành công (Chờ tích +${pointsEarned} điểm)`,
+        message: `Đơn hàng ${qty} ${product.unit} ${product.name} (${total.toLocaleString("vi-VN")}đ) đã chuyển xuống kho lạnh đóng gói. Bạn sẽ được cộng +${pointsEarned} điểm AgriClub ngay khi nhận hàng & thanh toán COD!`,
+        type: "order",
+        link: `/dashboard/customer?tab=orders&order=${generatedOrderCode}`,
+      });
+      toast.success(`Đặt hàng COD thành công! Mã đơn #${generatedOrderCode}. Đang mở chi tiết đơn hàng...`);
+      setTimeout(() => {
+        onClose();
+        router.push(`/dashboard/customer?tab=orders&order=${generatedOrderCode}`);
+      }, 800);
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : "Có lỗi xảy ra khi tạo đơn hàng.";
+      toast.error(errMsg);
+    } finally {
+      setIsSubmitting(false);
+    }
+  }
+
+  function handleCopyTransferContent(text: string) {
+    if (typeof navigator !== "undefined" && navigator.clipboard) {
+      navigator.clipboard.writeText(text);
+      setHasCopiedContent(true);
+      toast.success(`Đã sao chép: "${text}"`);
+      setTimeout(() => setHasCopiedContent(false), 2500);
+    }
+  }
+
+  return (
+    <div
+      onClick={handleSafeClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/65 backdrop-blur-sm animate-in fade-in duration-200 overflow-y-auto cursor-pointer"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl max-w-2xl w-full my-auto shadow-2xl border border-emerald-100 overflow-hidden flex flex-col max-h-[92vh] cursor-default"
+      >
+        {/* Modal Header */}
+        <div className="px-5 py-4 border-b border-gray-100 bg-gradient-to-r from-emerald-900 via-teal-900 to-emerald-950 text-white flex items-center justify-between shrink-0 shadow-sm">
+          {isViewingTerms ? (
+            /* Header for Terms View */
+            <div className="flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => setIsViewingTerms(false)}
+                className="w-8 h-8 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+                title="Quay lại đơn hàng"
+              >
+                <ArrowLeft size={16} />
+              </button>
+              <div>
+                <h3 className="font-extrabold text-sm sm:text-base">Điều Khoản Dịch Vụ & Bảo Quản Nông Sản</h3>
+                <p className="text-[11px] text-emerald-200/90">Áp dụng cho mọi đơn mua trên hệ thống AgriTrace AI</p>
+              </div>
+            </div>
+          ) : (
+            /* Header for Checkout Wizard */
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-emerald-500/20 border border-emerald-400/30 flex items-center justify-center font-bold text-sm text-emerald-300 shadow-inner">
+                <Zap size={18} className="fill-emerald-300" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="font-extrabold text-sm sm:text-base tracking-tight">Mua Ngay Nông Sản Siêu Tốc</h3>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-800 text-emerald-200 border border-emerald-700/60">
+                    Chuỗi Lạnh 24H
+                  </span>
+                </div>
+                <p className="text-[11px] text-emerald-200/90">
+                  Đặt trực tiếp 1 sản phẩm — Tách biệt, không làm xáo trộn giỏ hàng chính
+                </p>
+              </div>
+            </div>
+          )}
+          <button
+            onClick={handleSafeClose}
+            className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+            title="Đóng"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        {/* ── Stepper Indicator Bar (Only visible during checkout) ── */}
+        {!completedOrderCode && !isViewingTerms && (
+          <div className="px-5 py-3 bg-gradient-to-r from-emerald-50/80 via-teal-50/60 to-emerald-50/80 border-b border-emerald-100 shrink-0">
+            <div className="flex items-center justify-between max-w-md mx-auto text-xs font-bold relative">
+              {/* Step 1 Button */}
+              <button
+                type="button"
+                onClick={() => setCurrentStep(1)}
+                className={cn(
+                  "flex items-center gap-1.5 transition-all cursor-pointer relative z-10",
+                  currentStep === 1
+                    ? "text-emerald-950 font-black"
+                    : currentStep > 1
+                    ? "text-emerald-700 font-semibold"
+                    : "text-gray-400"
+                )}
+              >
+                <span
+                  className={cn(
+                    "w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold transition-all shadow-2xs",
+                    currentStep === 1
+                      ? "bg-emerald-700 text-white ring-2 ring-emerald-300"
+                      : currentStep > 1
+                      ? "bg-emerald-600 text-white"
+                      : "bg-gray-200 text-gray-500"
+                  )}
+                >
+                  {currentStep > 1 ? "✓" : "1"}
+                </span>
+                <span className="text-[11px] sm:text-xs">1. Nông Sản & Voucher</span>
+              </button>
+
+              {/* Progress Line 1 */}
+              <div className="flex-1 h-0.5 mx-2 bg-gray-200 relative overflow-hidden rounded-full">
+                <div
+                  className="h-full bg-emerald-600 transition-all duration-300"
+                  style={{ width: currentStep >= 2 ? "100%" : "0%" }}
+                />
+              </div>
+
+              {/* Step 2 Button */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (currentStep >= 2) setCurrentStep(2);
+                  else handleGoToStep2();
+                }}
+                className={cn(
+                  "flex items-center gap-1.5 transition-all relative z-10 cursor-pointer",
+                  currentStep === 2
+                    ? "text-emerald-950 font-black"
+                    : currentStep > 2
+                    ? "text-emerald-700 font-semibold"
+                    : "text-gray-400"
+                )}
+              >
+                <span
+                  className={cn(
+                    "w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold transition-all shadow-2xs",
+                    currentStep === 2
+                      ? "bg-emerald-700 text-white ring-2 ring-emerald-300"
+                      : currentStep > 2
+                      ? "bg-emerald-600 text-white"
+                      : "bg-gray-200 text-gray-500"
+                  )}
+                >
+                  {currentStep > 2 ? "✓" : "2"}
+                </span>
+                <span className="text-[11px] sm:text-xs">2. Giao Hàng</span>
+              </button>
+
+              {/* Progress Line 2 */}
+              <div className="flex-1 h-0.5 mx-2 bg-gray-200 relative overflow-hidden rounded-full">
+                <div
+                  className="h-full bg-emerald-600 transition-all duration-300"
+                  style={{ width: currentStep >= 3 ? "100%" : "0%" }}
+                />
+              </div>
+
+              {/* Step 3 Button */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (currentStep === 3) return;
+                  handleGoToStep3();
+                }}
+                className={cn(
+                  "flex items-center gap-1.5 transition-all relative z-10 cursor-pointer",
+                  currentStep === 3
+                    ? "text-emerald-950 font-black"
+                    : "text-gray-400"
+                )}
+              >
+                <span
+                  className={cn(
+                    "w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-bold transition-all shadow-2xs",
+                    currentStep === 3
+                      ? "bg-emerald-700 text-white ring-2 ring-emerald-300"
+                      : "bg-gray-200 text-gray-500"
+                  )}
+                >
+                  3
+                </span>
+                <span className="text-[11px] sm:text-xs">3. Thanh Toán</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ── Sub-Breadcrumb when viewing Terms ── */}
+        {isViewingTerms && (
+          <div className="px-5 py-2.5 bg-emerald-50/70 border-b border-emerald-100 flex items-center justify-between text-xs text-emerald-900 font-semibold shrink-0">
+            <div className="flex items-center gap-1.5">
+              <span>Đơn Đặt Hàng</span>
+              <ChevronRight size={12} className="text-emerald-500" />
+              <span className="font-bold text-emerald-950">Quy Chế Hoạt Động & Bảo Vệ Khách Hàng</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setIsViewingTerms(false)}
+              className="text-xs text-emerald-800 hover:text-emerald-950 font-bold hover:underline cursor-pointer flex items-center gap-0.5"
+            >
+              <span>← Trở lại bước thanh toán</span>
+            </button>
+          </div>
+        )}
+
+        {/* Modal Body */}
+        <div className="p-5 sm:p-6 overflow-y-auto space-y-5 text-sm flex-1">
+          {/* ═════════════════════════════════════════════════════════════ */}
+          {/* VIEW: TERMS & POLICIES (INLINE - HOÀN TOÀN KHÔNG BỊ TRÙNG LỖI) */}
+          {/* ═════════════════════════════════════════════════════════════ */}
+          {isViewingTerms ? (
+            <div className="space-y-4 animate-in fade-in duration-200">
+              <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-50 to-teal-50 border border-emerald-200 space-y-1.5">
+                <div className="flex items-center gap-2 text-emerald-950 font-black text-sm">
+                  <ShieldCheck size={18} className="text-emerald-700" />
+                  <span>Chính Sách & Cam Kết Chuỗi Cung Ứng Nông Sản Sạch</span>
+                </div>
+                <p className="text-xs text-emerald-900/90 leading-relaxed">
+                  AgriTrace AI cam kết bảo vệ 100% quyền lợi người tiêu dùng nông sản sạch với 4 nguyên tắc hoạt động chính:
+                </p>
+              </div>
+
+              {/* 4 Policy Points */}
+              <div className="space-y-3 text-xs text-gray-700 leading-relaxed">
+                <div className="p-3.5 rounded-2xl bg-white border border-gray-200/90 shadow-2xs space-y-1.5">
+                  <div className="flex items-center gap-2 text-gray-950 font-extrabold text-xs">
+                    <Leaf size={15} className="text-emerald-700" />
+                    <span>1. Tiêu Chuẩn Nông Sản Sạch & Nguồn Gốc Minh Bạch</span>
+                  </div>
+                  <p className="text-[11px] text-gray-600 pl-6 leading-relaxed">
+                    100% nông sản niêm yết trên AgriTrace đều đạt tiêu chuẩn VietGAP, GlobalGAP hoặc Organic hữu cơ, có mã QR GS1 truy xuất thời gian thu hoạch, phân bón/dinh dưỡng và nhật ký chăm sóc tận vườn.
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-2xl bg-white border border-gray-200/90 shadow-2xs space-y-1.5">
+                  <div className="flex items-center gap-2 text-gray-950 font-extrabold text-xs">
+                    <Truck size={15} className="text-cyan-700" />
+                    <span>2. Quy Định Vận Chuyển Chuỗi Lạnh 2°C - 5°C Khép Kín</span>
+                  </div>
+                  <p className="text-[11px] text-gray-600 pl-6 leading-relaxed">
+                    Nông sản được bảo quản bằng thùng xe lạnh chuyên dụng kiểm soát nhiệt độ từ 2°C đến 5°C suốt tuyến đường, đóng gói màng thở sinh học ngăn đọng sương, giữ nguyên độ tươi giòn và dưỡng chất tự nhiên.
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-2xl bg-white border border-gray-200/90 shadow-2xs space-y-1.5">
+                  <div className="flex items-center gap-2 text-gray-950 font-extrabold text-xs">
+                    <RotateCcw size={15} className="text-amber-700" />
+                    <span>3. Chính Sách Đổi Trả 1-Đổi-1 & Hoàn Tiền Trong Vòng 24 Giờ</span>
+                  </div>
+                  <p className="text-[11px] text-gray-600 pl-6 leading-relaxed">
+                    Khách hàng được quyền <strong>đồng kiểm cùng tài xế khi nhận hàng</strong>. Nếu phát hiện dập nát, hỏng hóc hoặc không đúng chuẩn, AgriTrace đổi mới 1-đổi-1 hoàn toàn miễn phí hoặc hoàn tiền 100% qua tài khoản ngân hàng trong 2 giờ.
+                  </p>
+                </div>
+
+                <div className="p-3.5 rounded-2xl bg-white border border-gray-200/90 shadow-2xs space-y-1.5">
+                  <div className="flex items-center gap-2 text-gray-950 font-extrabold text-xs">
+                    <Lock size={15} className="text-purple-700" />
+                    <span>4. Phương Thức Thanh Toán An Toàn & Bảo Mật Dữ Liệu</span>
+                  </div>
+                  <p className="text-[11px] text-gray-600 pl-6 leading-relaxed">
+                    Hỗ trợ thanh toán bảo mật VietQR Napas 24/7 (cổng payOS) và Thanh toán tiền mặt khi nhận hàng (COD). Toàn bộ dữ liệu người dùng được mã hóa SSL 256-bit chuẩn an toàn thông tin.
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : completedOrderCode && !showPayosQr && paymentMethod !== "payos" ? (
+            /* ═════════════════════════════════════════════════════════════ */
+            /* STEP 4: ĐẶT HÀNG THÀNH CÔNG (TỰ ĐỘNG CHUYỂN SANG ĐƠN HÀNG)    */
+            /* ═════════════════════════════════════════════════════════════ */
+            <div className="text-center py-5 space-y-5 animate-in fade-in zoom-in-95 duration-200">
+              <div className="w-16 h-16 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center mx-auto shadow-sm ring-8 ring-emerald-50">
+                <CheckCircle2 size={36} />
+              </div>
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-800 bg-emerald-100 px-3 py-1 rounded-full">
+                  Đặt Hàng Thành Công
+                </span>
+                <h4 className="text-xl font-black text-gray-950 pt-1">
+                  Đơn Hàng Đã Được Tiếp Nhận!
+                </h4>
+                <p className="text-xs text-gray-600">
+                  Mã định danh đơn hàng: <strong className="text-emerald-800 text-sm font-mono font-bold">#{completedOrderCode}</strong>
+                </p>
+                <div className="pt-1 flex items-center justify-center gap-1.5 text-xs text-emerald-800 font-semibold animate-pulse">
+                  <Loader2 size={13} className="animate-spin text-emerald-700" />
+                  <span>Đang tự động chuyển sang trang quản lý đơn hàng...</span>
+                </div>
+              </div>
+
+              {/* Order Recap Box */}
+              <div className="p-4 rounded-2xl bg-gray-50 border border-gray-200 text-left text-xs space-y-2 max-w-md mx-auto">
+                <div className="flex justify-between text-gray-600">
+                  <span>Sản phẩm thu hoạch:</span>
+                  <span className="font-bold text-gray-900">{qty} x {product.name}</span>
+                </div>
+                <div className="flex justify-between text-gray-600">
+                  <span>Người nhận:</span>
+                  <span className="font-semibold text-gray-900">{receiverName} ({receiverPhone})</span>
+                </div>
+                <div className="flex justify-between items-start gap-3 text-gray-600">
+                  <span className="shrink-0">Địa chỉ giao hàng:</span>
+                  <span className="font-medium text-gray-900 text-right break-words">{receiverAddress}</span>
+                </div>
+                <div className="flex justify-between text-gray-600">
+                  <span>Phương thức:</span>
+                  <span className="font-semibold text-emerald-800">
+                    Thanh toán tiền mặt khi nhận hàng (COD)
+                  </span>
+                </div>
+                <div className="pt-2 border-t border-gray-200 flex justify-between font-bold text-gray-900 text-sm">
+                  <span>Tổng thanh toán:</span>
+                  <span className="text-emerald-800 font-extrabold">{total.toLocaleString("vi-VN")} đ</span>
+                </div>
+              </div>
+
+              <div className="pt-2 flex flex-col sm:flex-row items-center justify-center gap-3">
+                <Link
+                  href={`/dashboard/customer?tab=orders&order=${completedOrderCode}`}
+                  onClick={onClose}
+                  className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-800 hover:to-teal-800 text-white text-xs font-bold transition-all shadow-md flex items-center justify-center gap-1.5"
+                >
+                  <Package size={15} />
+                  <span>Xem Chi Tiết Đơn Mua Ngay →</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  Đóng & Mua tiếp
+                </button>
+              </div>
+            </div>
+          ) : showPayosQr && payosData ? (
+            /* ═════════════════════════════════════════════════════════════ */
+            /* payOS VietQR Payment State (30-Min Payment Countdown)         */
+            /* ═════════════════════════════════════════════════════════════ */
+            <div className="space-y-3 text-center animate-in fade-in duration-200">
+              <div className="bg-gradient-to-b from-emerald-50 to-teal-50/40 rounded-2xl p-3.5 sm:p-4 border border-emerald-200 space-y-2.5">
+                {/* Compact Header + Always-Visible 30-Minute Countdown */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-emerald-200/70">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-950">
+                    <QrCode size={16} className="text-emerald-700 shrink-0" />
+                    <span>Quét VietQR · Đơn #{completedOrderCode}</span>
+                  </div>
+                  <div
+                    className={cn(
+                      "px-2.5 py-1 rounded-xl font-mono font-black text-xs flex items-center gap-1.5 shadow-2xs shrink-0",
+                      holdSecondsLeft <= 0
+                        ? "bg-rose-700 text-white"
+                        : holdSecondsLeft <= 300
+                        ? "bg-rose-600 text-white"
+                        : "bg-amber-900 text-amber-100"
+                    )}
+                  >
+                    <Clock size={13} />
+                    <span>{holdSecondsLeft <= 0 ? "Hết hạn 00:00" : `Còn ${formatCountdown(holdSecondsLeft)}`}</span>
+                  </div>
+                </div>
+
+                {holdSecondsLeft <= 0 ? (
+                  <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 font-medium text-left">
+                    Quá 30 phút chưa thanh toán — Đơn <strong>#{completedOrderCode}</strong> đã được tự động hủy. Hàng tồn kho và mã ưu đãi (nếu còn hạn) đã được mở khóa lại.
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-gray-600">
+                    Chuyển khoản trong <strong>30 phút</strong>; quá hạn đơn tự động hủy và hoàn lại voucher nếu còn hạn.
+                  </p>
+                )}
+
+                {/* QR Code Container */}
+                <div className="bg-white p-2.5 rounded-2xl shadow-sm border border-emerald-200/80 inline-block mx-auto relative overflow-hidden">
+                  {payosData.qrCode ? (
+                    <img
+                      src={payosData.qrCode}
+                      alt="VietQR payOS"
+                      className={cn("w-44 h-44 object-contain rounded-xl mx-auto", holdSecondsLeft <= 0 && "opacity-25 blur-[2px]")}
+                    />
+                  ) : (
+                    <div className="w-44 h-44 flex items-center justify-center text-xs text-gray-400">
+                      Đang tạo mã VietQR...
+                    </div>
+                  )}
+                  {holdSecondsLeft <= 0 && (
+                    <div className="absolute inset-0 flex items-center justify-center bg-white/75 p-3">
+                      <span className="px-3 py-1 rounded-full bg-rose-700 text-white text-[11px] font-bold shadow">
+                        Đơn đã tự động hủy
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-0.5">
+                  <span className="text-xs text-gray-500 font-medium">Số tiền chuyển khoản chính xác:</span>
+                  <div className="text-2xl font-black text-emerald-800 tracking-tight">
+                    {payosData.amount.toLocaleString("vi-VN")} đ
+                  </div>
+                </div>
+
+                {/* Account Details Box */}
+                <div className="text-xs text-gray-700 bg-white/95 p-3 rounded-xl border border-emerald-100 text-left space-y-1.5">
+                  <div className="flex justify-between items-center">
+                    <span className="text-gray-500">Ngân hàng:</span>
+                    <span className="font-bold text-gray-900">{payosData.bankName}</span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-gray-500">Số tài khoản:</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-black text-emerald-900">{payosData.accountNumber}</span>
+                      <button
+                        type="button"
+                        disabled={!payosData.accountNumber}
+                        onClick={() => {
+                          if (payosData.accountNumber) handleCopyTransferContent(payosData.accountNumber);
+                        }}
+                        className="p-1 hover:bg-gray-100 rounded text-gray-500 hover:text-gray-800 transition-colors cursor-pointer"
+                        title="Sao chép số tài khoản"
+                      >
+                        <Copy size={12} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-gray-500">Tên người thụ hưởng:</span>
+                    <span className="font-semibold text-gray-900 uppercase text-[11px]">{payosData.accountName || "AGRITRACE VIETNAM CORP"}</span>
+                  </div>
+                  <div className="flex justify-between items-center pt-1 border-t border-gray-100">
+                    <span className="text-gray-500">Nội dung CK:</span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono font-black text-emerald-900 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                        {payosData.description}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyTransferContent(payosData.description)}
+                        className="p-1 hover:bg-gray-100 rounded text-gray-500 hover:text-gray-800 transition-colors cursor-pointer"
+                        title="Sao chép nội dung"
+                      >
+                        <Copy size={12} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {hasCopiedContent && (
+                  <div className="text-[11px] text-emerald-700 font-bold bg-emerald-100/80 py-1 rounded-lg">
+                    ✓ Đã sao chép vào bộ nhớ tạm!
+                  </div>
+                )}
+              </div>
+
+              {/* Action Buttons */}
+              {holdSecondsLeft <= 0 ? (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      router.push(`/dashboard/customer?tab=orders&order=${completedOrderCode}`);
+                    }}
+                    className="w-full sm:w-auto px-6 py-2.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-black shadow-md transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <RotateCcw size={14} />
+                    <span>Xem Đơn Đã Hủy & Đặt Lại</span>
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-emerald-800 font-medium">
+                    Hệ thống tự động xác nhận đơn hàng ngay sau khi nhận được chuyển khoản.
+                  </p>
+                  <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
+                    {payosData.checkoutUrl && (
+                      <a
+                        href={payosData.checkoutUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="w-full sm:w-auto px-4 py-2 rounded-xl border border-emerald-600 text-emerald-800 hover:bg-emerald-50 text-xs font-bold transition-all flex items-center justify-center gap-1.5"
+                      >
+                        <ExternalLink size={14} />
+                        <span>Mở Trang Thanh Toán QR</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSafeClose}
+                      className="w-full sm:w-auto px-4 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-900 text-xs font-bold transition-colors cursor-pointer"
+                    >
+                      Thanh toán sau trong Đơn Mua (còn {formatCountdown(holdSecondsLeft)}) →
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : currentStep === 1 ? (
+            /* ═════════════════════════════════════════════════════════════ */
+            /* BƯỚC 1: XÁC NHẬN NÔNG SẢN & ÁP DỤNG MÃ VOUCHER                */
+            /* ═════════════════════════════════════════════════════════════ */
+            <div className="space-y-4 animate-in fade-in duration-150">
+              {!user && (
+                <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                  <div className="space-y-0.5 text-amber-950">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <ShieldCheck size={15} className="text-amber-600 shrink-0" />
+                      <span>Vui lòng Đăng nhập tài khoản để Đặt mua & Tích điểm (+{pointsEarned} điểm)</span>
+                    </div>
+                    <p className="text-[11px] text-amber-800 leading-snug">
+                      Đăng nhập giúp lưu đơn hàng vào tài khoản của bạn, áp dụng Voucher (1 lượt/tài khoản) và theo dõi đơn VietQR.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={redirectToLoginForOrder}
+                    className="px-3.5 py-2 rounded-xl bg-amber-700 hover:bg-amber-800 text-white font-bold text-xs shrink-0 transition-colors cursor-pointer"
+                  >
+                    Đăng nhập ngay →
+                  </button>
+                </div>
+              )}
+
+              {/* Product Card with Stepper */}
+              <div className="p-4 rounded-2xl bg-gradient-to-r from-emerald-50/70 via-teal-50/40 to-white border border-emerald-100 flex items-center justify-between gap-3 shadow-2xs">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="w-16 h-16 rounded-2xl overflow-hidden bg-white border border-gray-200 shrink-0 relative shadow-2xs">
+                    <Image
+                      src={product.image || "/images/products/xa-lach.jpg"}
+                      alt={product.name}
+                      fill
+                      sizes="64px"
+                      className="object-cover"
+                    />
+                  </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-[10px] font-bold px-1.5 py-0.2 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        {product.cert || "VietGAP"}
+                      </span>
+                      <span className="text-[11px] text-gray-500 truncate">
+                        {product.farm || product.origin || "Mộc Châu / Đà Lạt"}
+                      </span>
+                    </div>
+                    <h4 className="font-extrabold text-gray-950 text-sm truncate">
+                      {product.name}
+                    </h4>
+                    <div className="text-xs font-black text-emerald-800">
+                      {(product.price || 0).toLocaleString("vi-VN")} đ <span className="font-normal text-gray-400">/ {product.unit || "KG"}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Qty Stepper */}
+                <div className="flex items-center border border-gray-300 rounded-xl bg-white shadow-2xs overflow-hidden shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setQty((q) => Math.max(1, q - 1))}
+                    disabled={qty <= 1}
+                    className="w-8 h-8 flex items-center justify-center hover:bg-gray-100 text-gray-700 disabled:opacity-40 transition-colors cursor-pointer"
+                  >
+                    <Minus size={13} />
+                  </button>
+                  <span className="w-8 text-center text-xs font-black text-gray-900 border-x border-gray-200">{qty}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextQty = qty + 1;
+                      if (product.stockLeft > 0 && nextQty > product.stockLeft) {
+                        setStockOverflowPrompt({
+                          productName: product.name,
+                          unit: product.unit || "kg",
+                          requestedQty: nextQty,
+                          availableQty: product.stockLeft,
+                          onBuyRemaining: () => {
+                            setQty(product.stockLeft);
+                            setStockOverflowPrompt(null);
+                          },
+                          onCancelSwitch: () => {
+                            setStockOverflowPrompt(null);
+                            onClose();
+                          },
+                        });
+                        return;
+                      }
+                      setQty(nextQty);
+                    }}
+                    className="w-8 h-8 flex items-center justify-center hover:bg-gray-100 text-gray-700 transition-colors cursor-pointer"
+                  >
+                    <Plus size={13} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Shopee-style Voucher Picker Section */}
+              <ShopeeVoucherPicker
+                vouchers={activeVouchers}
+                subtotal={subtotal}
+                shippingFee={baseShipping}
+                items={[{ cert: product.cert, subtotal }]}
+                userTier={userTier}
+                firstOrderEligible={firstOrderEligible}
+                usedCodes={usedVoucherCodes}
+                selectedDiscountCode={selectedDiscountVoucher?.code ?? null}
+                selectedFreeshipCode={selectedFreeshipVoucher?.code ?? null}
+                onSelectVoucher={handleSelectPickerVoucher}
+                onRemoveCategory={handleRemoveVoucherCategory}
+                onApplyCustomCode={handleApplyVoucher}
+                isApplyingCode={isValidatingVoucher}
+                customError={voucherError}
+              />
+
+              {/* Step 1 Price Breakdown */}
+              <div className="p-3.5 rounded-2xl bg-gray-50 border border-gray-200/80 space-y-2 text-xs">
+                <div className="flex justify-between text-gray-600">
+                  <span>Tiền hàng ({qty} x {(product.price || 0).toLocaleString("vi-VN")} đ):</span>
+                  <span className="font-semibold text-gray-900">{subtotal.toLocaleString("vi-VN")} đ</span>
+                </div>
+                <div className="flex justify-between text-gray-600">
+                  <span>Phí giao hàng xe lạnh 24H:</span>
+                  <span>
+                    {isFreeship ? (
+                      <strong className="text-emerald-700">
+                        <span className="line-through text-gray-400 font-normal mr-1.5">25.000 đ</span>
+                        Miễn phí ({selectedFreeshipVoucher?.code})
+                      </strong>
+                    ) : (
+                      "25.000 đ"
+                    )}
+                  </span>
+                </div>
+                {productDiscountAmount > 0 && selectedDiscountVoucher && (
+                  <div className="flex justify-between text-emerald-700 font-bold">
+                    <span>Mã giảm giá ({selectedDiscountVoucher.code}):</span>
+                    <span>-{productDiscountAmount.toLocaleString("vi-VN")} đ</span>
+                  </div>
+                )}
+                <div className="pt-2 border-t border-gray-200 flex justify-between text-sm font-extrabold text-gray-900">
+                  <span>Tổng tạm tính:</span>
+                  <span className="text-base text-emerald-800 font-black">
+                    {total.toLocaleString("vi-VN")} đ
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : currentStep === 2 ? (
+            /* ═════════════════════════════════════════════════════════════ */
+            /* BƯỚC 2: THÔNG TIN GIAO HÀNG & XE LẠNH 24H                     */
+            /* ═════════════════════════════════════════════════════════════ */
+            <div className="space-y-4 animate-in fade-in duration-150">
+              <div className="flex items-center gap-2 pb-2 border-b border-gray-100">
+                <MapPin size={16} className="text-emerald-700" />
+                <h4 className="font-extrabold text-gray-900 text-sm">Địa Chỉ & Thông Tin Nhận Hàng</h4>
+              </div>
+
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-gray-700 flex items-center gap-1">
+                      <User size={12} className="text-gray-400" />
+                      <span>Họ và tên người nhận *</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={receiverName}
+                      onChange={(e) => setReceiverName(e.target.value)}
+                      placeholder="Ví dụ: Lê Quang Minh"
+                      className="w-full h-10 px-3 text-xs rounded-xl border border-gray-300 bg-white focus:border-emerald-600 focus:ring-1 focus:ring-emerald-500 outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-bold text-gray-700 flex items-center gap-1">
+                      <Phone size={12} className="text-gray-400" />
+                      <span>Số điện thoại liên hệ *</span>
+                    </label>
+                    <input
+                      type="tel"
+                      value={receiverPhone}
+                      onChange={(e) => setReceiverPhone(e.target.value)}
+                      placeholder="Ví dụ: 0988776655"
+                      className="w-full h-10 px-3 text-xs rounded-xl border border-gray-300 bg-white focus:border-emerald-600 focus:ring-1 focus:ring-emerald-500 outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[11px] font-bold text-gray-700 flex items-center gap-1">
+                    <MapPin size={12} className="text-gray-400" />
+                    <span>Địa chỉ chi tiết (Số nhà, đường, phường, quận, TP) *</span>
+                  </label>
+                  <input
+                    type="text"
+                    value={receiverAddress}
+                    onChange={(e) => setReceiverAddress(e.target.value)}
+                    placeholder="Số 123 Cầu Giấy, Phường Dịch Vọng, Cầu Giấy, Hà Nội"
+                    className="w-full h-10 px-3 text-xs rounded-xl border border-gray-300 bg-white focus:border-emerald-600 focus:ring-1 focus:ring-emerald-500 outline-none"
+                  />
+                </div>
+
+                {/* Delivery Time Slot */}
+                <div className="space-y-1.5 pt-1">
+                  <label className="text-[11px] font-bold text-gray-700 flex items-center gap-1">
+                    <Clock size={12} className="text-gray-400" />
+                    <span>Khung giờ giao nhận xe lạnh mong muốn</span>
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                    {[
+                      { id: "all_day", label: "⚡ Giao hỏa tốc 24H", sub: "Thuận tiện giao sớm" },
+                      { id: "office_hours", label: "🏢 Giờ hành chính", sub: "08:00 - 17:00" },
+                      { id: "after_hours", label: "🌙 Ngoài giờ", sub: "Sau 17:30 tối" },
+                    ].map((slot) => (
+                      <button
+                        key={slot.id}
+                        type="button"
+                        onClick={() => setDeliverySlot(slot.id)}
+                        className={cn(
+                          "p-2.5 rounded-xl border text-left transition-all cursor-pointer",
+                          deliverySlot === slot.id
+                            ? "border-emerald-600 bg-emerald-50/80 font-bold text-emerald-950 ring-1 ring-emerald-500 shadow-2xs"
+                            : "border-gray-200 hover:border-gray-300 text-gray-600 bg-white"
+                        )}
+                      >
+                        <div className="text-xs">{slot.label}</div>
+                        <div className="text-[10px] text-gray-400 font-normal">{slot.sub}</div>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Delivery Note */}
+                <div className="space-y-1 pt-1">
+                  <label className="text-[11px] font-bold text-gray-700">Ghi chú cho tài xế xe lạnh (Tùy chọn)</label>
+                  <input
+                    type="text"
+                    value={deliveryNote}
+                    onChange={(e) => setDeliveryNote(e.target.value)}
+                    placeholder="Ví dụ: Gọi trước 15 phút khi đến, giao lên tầng 4..."
+                    className="w-full h-10 px-3 text-xs rounded-xl border border-gray-300 bg-white focus:border-emerald-600 focus:ring-1 focus:ring-emerald-500 outline-none"
+                  />
+                </div>
+
+                <div className="p-3 rounded-xl bg-cyan-50/80 border border-cyan-200 text-[11px] text-cyan-900 flex items-center gap-2">
+                  <Truck size={16} className="text-cyan-700 shrink-0" />
+                  <span>Cam kết bảo quản xe lạnh nhiệt độ 2°C - 5°C suốt quá trình vận chuyển.</span>
+                </div>
+              </div>
+            </div>
+          ) : (
+            /* ═════════════════════════════════════════════════════════════ */
+            /* BƯỚC 3: PHƯƠNG THỨC THANH TOÁN, ĐIỀU KHOẢN & TỔNG KẾT ĐƠN     */
+            /* ═════════════════════════════════════════════════════════════ */
+            <div className="space-y-4 animate-in fade-in duration-150">
+              <div className="flex items-center gap-2 pb-2 border-b border-gray-100">
+                <CreditCard size={16} className="text-emerald-700" />
+                <h4 className="font-extrabold text-gray-900 text-sm">Chọn Phương Thức Thanh Toán</h4>
+              </div>
+
+              {/* Payment Method Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setPaymentMethod("payos")}
+                  className={cn(
+                    "p-3.5 rounded-2xl border text-left flex flex-col justify-between transition-all cursor-pointer relative",
+                    paymentMethod === "payos"
+                      ? "border-emerald-600 bg-emerald-50/80 ring-2 ring-emerald-500/30 shadow-2xs"
+                      : "border-gray-200 hover:border-gray-300 bg-white"
+                  )}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-extrabold text-gray-950 text-xs">Chuyển khoản VietQR 24/7</span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-700 text-white shadow-2xs">
+                      Khuyên Dùng
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-gray-500 leading-snug">
+                    Quét mã VietQR bằng mọi App ngân hàng, tự động xác nhận trong 2 giây.
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setPaymentMethod("cod")}
+                  className={cn(
+                    "p-3.5 rounded-2xl border text-left flex flex-col justify-between transition-all cursor-pointer",
+                    paymentMethod === "cod"
+                      ? "border-emerald-600 bg-emerald-50/80 ring-2 ring-emerald-500/30 shadow-2xs"
+                      : "border-gray-200 hover:border-gray-300 bg-white"
+                  )}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="font-extrabold text-gray-950 text-xs">Thanh toán khi nhận hàng (COD)</span>
+                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-gray-100 text-gray-700">
+                      Tiền Mặt
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-gray-500 leading-snug">
+                    Nhận nông sản tươi mát, kiểm tra chất lượng rồi mới trả tiền cho tài xế.
+                  </span>
+                </button>
+              </div>
+
+              {/* Loyalty points banner */}
+              <div className="p-3 rounded-2xl bg-amber-50/80 border border-amber-200 text-xs text-amber-950 flex items-center justify-between gap-2 shadow-2xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Sparkles size={16} className="text-amber-600 shrink-0" />
+                  <div className="min-w-0">
+                    <span className="font-semibold block">Tích lũy điểm thưởng đơn này:</span>
+                    <span className="text-[11px] text-amber-800/85 block leading-snug">
+                      {pointsMultiplier > 1
+                        ? `Đã áp dụng hệ số hạng thành viên (×${pointsMultiplier}) · Tự động cộng vào ví sau thanh toán.`
+                        : "Điểm thưởng tự động cộng vào Ví AgriClub sau khi hoàn tất thanh toán."}
+                    </span>
+                  </div>
+                </div>
+                <strong className="text-amber-800 font-extrabold shrink-0">+{pointsEarned} điểm AgriClub</strong>
+              </div>
+
+              {/* ── BẢNG TỔNG KẾT THANH TOÁN CHI TIẾT ── */}
+              <div className="p-4 rounded-2xl bg-gray-50/95 border border-gray-200 space-y-2.5 text-xs shadow-2xs">
+                <div className="font-extrabold text-gray-900 text-xs uppercase tracking-wider pb-1.5 border-b border-gray-200 flex justify-between items-center">
+                  <span className="flex items-center gap-1.5 text-emerald-900">
+                    <FileText size={14} className="text-emerald-700" />
+                    <span>TỔNG KẾT THANH TOÁN ĐƠN HÀNG</span>
+                  </span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                    {paymentMethod === "payos" ? "VietQR 24/7" : "Thu Hộ COD"}
+                  </span>
+                </div>
+
+                <div className="flex justify-between items-start gap-2 text-gray-700">
+                  <div className="flex-1">
+                    <span className="font-bold text-gray-950">{product.name}</span>
+                    <span className="block text-[11px] text-gray-500 mt-0.5">
+                      Lô #{product.batchCode || "CHUAN-GAP"} · {qty} {product.unit || "KG"} × {(product.price || 0).toLocaleString("vi-VN")} đ
+                    </span>
+                  </div>
+                  <span className="font-bold text-gray-900 shrink-0">
+                    {subtotal.toLocaleString("vi-VN")} đ
+                  </span>
+                </div>
+
+                <div className="flex justify-between items-center text-gray-700">
+                  <div className="flex items-center gap-1 text-[11px]">
+                    <Truck size={13} className="text-gray-500" />
+                    <span>Phí giao xe lạnh chuyên dụng (2°C - 5°C):</span>
+                  </div>
+                  <span className="font-semibold">
+                    {isFreeship ? (
+                      <span className="text-emerald-700 font-bold">
+                        <span className="line-through text-gray-400 mr-1.5 font-normal">25.000 đ</span>
+                        0 đ (Freeship)
+                      </span>
+                    ) : (
+                      "25.000 đ"
+                    )}
+                  </span>
+                </div>
+
+                {discountAmount > 0 && (
+                  <div className="flex justify-between items-center text-emerald-700 font-bold bg-emerald-50/80 px-2 py-1 rounded-lg border border-emerald-200/60">
+                    <div className="flex items-center gap-1 text-[11px]">
+                      <Tag size={13} className="text-emerald-600" />
+                      <span>
+                        Ưu đãi áp dụng (
+                        {[selectedDiscountVoucher?.code, selectedFreeshipVoucher?.code].filter(Boolean).join(" + ")}
+                        ):
+                      </span>
+                    </div>
+                    <span>-{discountAmount.toLocaleString("vi-VN")} đ</span>
+                  </div>
+                )}
+
+                <div className="flex justify-between items-center text-gray-500 text-[11px]">
+                  <span>Thuế VAT:</span>
+                  <span>Đã bao gồm trong giá niêm yết</span>
+                </div>
+
+                {/* Recipient Snapshot */}
+                <div className="pt-2.5 border-t border-dashed border-gray-200 text-xs text-gray-600 space-y-1.5">
+                  <div className="flex justify-between items-baseline gap-4">
+                    <span className="text-gray-500 shrink-0">Người nhận:</span>
+                    <span className="font-bold text-gray-900 text-right">{receiverName} · {receiverPhone}</span>
+                  </div>
+                  <div className="flex justify-between items-start gap-4">
+                    <span className="text-gray-500 shrink-0">Địa chỉ giao:</span>
+                    <span className="font-medium text-gray-800 text-right leading-snug break-words">{receiverAddress}</span>
+                  </div>
+                  <div className="flex justify-between items-baseline gap-4">
+                    <span className="text-gray-500 shrink-0">Khung giờ:</span>
+                    <span className="font-semibold text-emerald-800 text-right">
+                      {deliverySlot === "all_day" ? "⚡ Giao hỏa tốc 24H" : deliverySlot === "office_hours" ? "🏢 Giờ hành chính (08:00 - 17:00)" : "🌙 Ngoài giờ (Sau 17:30)"}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Total Payment Row */}
+                <div className="pt-2.5 border-t border-gray-300 flex justify-between items-baseline text-sm font-extrabold text-gray-900">
+                  <div>
+                    <span className="text-sm font-bold text-gray-950 uppercase">TỔNG THANH TOÁN:</span>
+                    <span className="block text-[10px] text-gray-500 font-normal">
+                      {paymentMethod === "payos" ? "Thanh toán quét mã VietQR tự động" : "Thanh toán tiền mặt khi tài xế giao tới"}
+                    </span>
+                  </div>
+                  <div className="text-right">
+                    <span className="text-2xl text-emerald-800 font-black tracking-tight">
+                      {total.toLocaleString("vi-VN")} đ
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* ── ĐỒNG Ý ĐIỀU KHOẢN MUA HÀNG VÀ CHÍNH SÁCH BẢO QUẢN ── */}
+              <div
+                className={cn(
+                  "px-3.5 py-3 rounded-2xl border transition-colors",
+                  agreeTerms
+                    ? "bg-emerald-50/70 border-emerald-300"
+                    : "bg-amber-50/60 border-amber-300"
+                )}
+              >
+                <div className="flex items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    id="agreeTermsCheckbox"
+                    checked={agreeTerms}
+                    onChange={(e) => setAgreeTerms(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 rounded border-gray-300 text-emerald-700 focus:ring-emerald-500 cursor-pointer accent-emerald-700 shrink-0"
+                  />
+                  <div className="flex-1 min-w-0 text-xs text-gray-800 leading-relaxed space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-emerald-950">
+                        <label htmlFor="agreeTermsCheckbox" className="cursor-pointer select-none">
+                          Tôi đồng ý với{" "}
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setIsViewingTerms(true)}
+                          className="underline underline-offset-2 decoration-emerald-700 font-extrabold text-emerald-800 hover:text-emerald-950 cursor-pointer"
+                        >
+                          Điều khoản &amp; Chính sách bảo quản
+                        </button>
+                        <label htmlFor="agreeTermsCheckbox" className="cursor-pointer select-none">
+                          {" "}của AgriTrace
+                        </label>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsViewingTerms(true)}
+                        className="text-[11px] font-bold text-emerald-800 hover:underline cursor-pointer shrink-0"
+                      >
+                        Xem chi tiết →
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-gray-600">
+                      Đổi trả 1-đổi-1 miễn phí trong 24H nếu nông sản không đạt chuẩn kiểm định.
+                    </p>
+                    {!agreeTerms && (
+                      <p className="text-[11px] font-semibold text-amber-800">
+                        * Vui lòng tick ô đồng ý để bật nút Xác nhận đặt hàng.
+                      </p>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Modal Action Footers (Step-by-Step Navigation or Terms Actions) */}
+        {!completedOrderCode && (
+          <div className="p-4 sm:p-5 border-t border-gray-100 bg-gray-50/95 flex items-center justify-between gap-3 shrink-0">
+            {isViewingTerms ? (
+              /* Footer when viewing Terms: clean, zero z-index conflicts */
+              <>
+                <Link
+                  href="/terms"
+                  target="_blank"
+                  className="text-xs text-gray-500 hover:text-emerald-800 underline font-medium flex items-center gap-1"
+                >
+                  <span>Mở toàn văn điều khoản trong tab mới</span>
+                  <ExternalLink size={12} />
+                </Link>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsViewingTerms(false)}
+                    className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-700 hover:bg-gray-200/70 transition-colors cursor-pointer"
+                  >
+                    ← Quay lại
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAgreeTerms(true);
+                      setIsViewingTerms(false);
+                      toast.success("Đã đồng ý điều khoản dịch vụ & chính sách nông sản.");
+                    }}
+                    className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-800 hover:to-teal-800 text-white text-xs font-extrabold shadow-md hover:shadow-lg transition-all flex items-center gap-1.5 cursor-pointer active:scale-95"
+                  >
+                    <Check size={14} />
+                    <span>✓ Tôi Đã Đọc & Đồng Ý</span>
+                  </button>
+                </div>
+              </>
+            ) : currentStep === 1 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-600 hover:bg-gray-200/70 transition-colors cursor-pointer"
+                >
+                  Đóng
+                </button>
+                <button
+                  type="button"
+                  onClick={handleGoToStep2}
+                  className="px-6 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-95 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>Tiếp tục: Địa chỉ nhận hàng</span>
+                  <ChevronRight size={14} />
+                </button>
+              </>
+            ) : currentStep === 2 ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setCurrentStep(1)}
+                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-700 hover:bg-gray-200/70 transition-colors cursor-pointer flex items-center gap-1"
+                >
+                  <span>← Quay lại bước 1</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleGoToStep3}
+                  className="px-6 py-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-800 active:scale-95 text-white text-xs font-bold shadow-md hover:shadow-lg transition-all flex items-center gap-1.5 cursor-pointer"
+                >
+                  <span>Tiếp tục: Chọn thanh toán</span>
+                  <ChevronRight size={14} />
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setCurrentStep(2)}
+                  disabled={isSubmitting}
+                  className="px-4 py-2.5 rounded-xl text-xs font-bold text-gray-700 hover:bg-gray-200/70 transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                >
+                  <span>← Sửa địa chỉ</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmQuickOrder}
+                  disabled={isSubmitting || !agreeTerms}
+                  className={cn(
+                    "px-6 py-2.5 rounded-xl font-black text-xs shadow-md transition-all flex items-center gap-1.5",
+                    agreeTerms && !isSubmitting
+                      ? "bg-gradient-to-r from-emerald-700 to-teal-700 hover:from-emerald-800 hover:to-teal-800 text-white cursor-pointer active:scale-95 hover:shadow-lg"
+                      : "bg-gray-300 text-gray-500 cursor-not-allowed"
+                  )}
+                  title={!agreeTerms ? "Vui lòng tick đồng ý điều khoản trước khi đặt hàng" : "Xác nhận đặt hàng"}
+                >
+                    {isSubmitting ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin" />
+                      <span>{paymentMethod === "payos" ? "Đang tạo mã VietQR..." : "Đang tạo đơn hàng..."}</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>⚡ XÁC NHẬN ĐẶT HÀNG ({total.toLocaleString("vi-VN")} đ)</span>
+                      <ChevronRight size={14} />
+                    </>
+                  )}
+                </button>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      <StockOverflowModal
+        prompt={stockOverflowPrompt}
+        onClose={() => setStockOverflowPrompt(null)}
+      />
+    </div>
+  );
+}
